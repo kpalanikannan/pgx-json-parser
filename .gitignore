@@ -1,0 +1,32 @@
+cat > .gitignore <<'EOF'
+# Patient / research data
+*.json
+*.parquet
+*.csv
+
+# Nextflow
+work/
+.nextflow*
+.nextflow/
+
+# Pipeline outputs
+results/
+results_*/
+test_results/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+EOF
