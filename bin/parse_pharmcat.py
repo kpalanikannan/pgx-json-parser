@@ -259,19 +259,61 @@ def parse(a):
 def rd(d,cols=None):
  fs=glob.glob(os.path.join(d,'*.parquet'));return pa.concat_tables([pq.read_table(f,columns=cols) for f in fs]).to_pandas()
 def matrix(a):
- import pandas as pd
- col='phenotype_harmonised' if a.value=='harmonised' else 'phenotype';g=rd(a.gene_calls,['sample_id','guideline_source','gene',col,'phenotype_status']);g=g.dropna(subset=['gene',col]);g=g[g.phenotype_status=='CALLED'] if a.called_only else g;cells={}
- for (s,gn),d in g.groupby(['sample_id','gene'],sort=False):
-  ps=list(dict.fromkeys(d[col]));pairs=list(dict.fromkeys(zip(d.guideline_source,d[col])));cells.setdefault(s,{})[gn]=ps[0] if len(ps)==1 else ' | '.join(f'{x}:{y}' for x,y in pairs)
- w=pd.DataFrame.from_dict(cells,orient='index');m=rd(a.manifest);w=w.reindex(sorted(set(m.sample_id)|set(w.index)));ap=rd(a.apoe);w['APOE']=w.index.map(dict(zip(ap.sample_id,ap.apoe_status))).fillna('Not Found');w=w[['APOE']+sorted(x for x in w.columns if x!='APOE')];w.index.name='sample_id';o=Path(a.outdir);o.mkdir(parents=True,exist_ok=True);w.reset_index().to_parquet(o/'sample_gene_matrix.parquet',index=False);w.to_csv(o/'sample_gene_matrix.csv')
- summary=[('parser_version',V),('samples_total',m.sample_id.nunique()),('samples_ok',int((m.status=='OK').sum())),('samples_warn',int((m.status=='WARN').sum())),('samples_error',int((m.status=='ERROR').sum())),('unmapped_fields_total',int(m.n_unmapped_fields.sum()))];pd.DataFrame(summary,columns=['metric','value']).to_csv(o/'run_summary.csv',index=False)
- for d in a.ref_dirs:
-  name=Path(d).name;fs=glob.glob(os.path.join(d,'*.parquet'))
-  if name in REF and fs:
-   tab=pa.concat_tables([pq.read_table(f) for f in fs]);df=tab.to_pandas();keep=~df.duplicated(REF[name]);q=o.parent/'reference';q.mkdir(exist_ok=True);pq.write_table(tab.filter(pa.array(keep.values)),q/(name+'.parquet'),compression='zstd')
- # basic coverage
- cov=g.groupby(['guideline_source','gene','phenotype_status']).sample_id.nunique().unstack(fill_value=0).reset_index();cov.insert(2,'samples_total',m.sample_id.nunique());cov.to_csv(o/'gene_coverage.csv',index=False);print(f'matrix samples={len(w)} genes={len(w.columns)}')
-def cli():
- p=argparse.ArgumentParser();sp=p.add_subparsers(dest='cmd');q=sp.add_parser('parse');q.add_argument('--manifest',required=True);q.add_argument('--batch-id',default='b00001');q.add_argument('--outdir',default='.');q.add_argument('--format',choices=['parquet','csv'],default='parquet');q.add_argument('--detail',choices=['full','core'],default='full');q.add_argument('--emit-variants',action='store_true');q.add_argument('--include-drug-phenotypes',action='store_true');q.add_argument('--fail-on-error',action='store_true');m=sp.add_parser('matrix');m.add_argument('--gene-calls',required=True);m.add_argument('--apoe',required=True);m.add_argument('--manifest',required=True);m.add_argument('--outdir',default='matrix');m.add_argument('--value',choices=['raw','harmonised'],default='raw');m.add_argument('--ref-dirs',nargs='*',default=[]);m.add_argument('--called-only',action='store_true');m.add_argument('--include-drug-phenotypes',action='store_true');return p
-if __name__=='__main__':
- a=cli().parse_args();parse(a) if a.cmd=='parse' else matrix(a)
+    """Vectorised matrix/summary/reference step - scales to 200K+ samples."""
+    import pandas as pd
+    col = 'phenotype_harmonised' if a.value == 'harmonised' else 'phenotype'
+    out = Path(a.outdir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    g = rd(a.gene_calls, ['sample_id', 'guideline_source', 'gene', col, 'phenotype_status'])
+    m = rd(a.manifest)
+    ap = rd(a.apoe, ['sample_id', 'apoe_status'])
+
+    # gene coverage (before any filtering)
+    cov = (g.groupby(['guideline_source', 'gene', 'phenotype_status']).sample_id
+             .nunique().unstack(fill_value=0).reset_index())
+    cov.insert(2, 'samples_total', m.sample_id.nunique())
+    cov.to_csv(out / 'gene_coverage.csv', index=False)
+
+    # wide matrix: one value if sources agree, else SRC:value | SRC:value
+    g = g.dropna(subset=['sample_id', 'gene', col])
+    if a.called_only:
+        g = g[g.phenotype_status == 'CALLED']
+    g = (g.drop_duplicates(['sample_id', 'gene', 'guideline_source', col])
+          .sort_values(['sample_id', 'gene', 'guideline_source'], kind='stable'))
+    n = g.groupby(['sample_id', 'gene'])[col].transform('nunique')
+    g['cell'] = g[col].where(n == 1, g['guideline_source'] + ':' + g[col])
+    g = g.drop_duplicates(['sample_id', 'gene', 'cell'])
+    w = g.groupby(['sample_id', 'gene'], sort=False)['cell'].agg(' | '.join).unstack('gene')
+    del g
+
+    w = w.reindex(sorted(set(m.sample_id) | set(w.index)))
+    w['APOE'] = w.index.map(dict(zip(ap.sample_id, ap.apoe_status))).fillna('Not Found')
+    w = w[['APOE'] + sorted(c for c in w.columns if c != 'APOE')]
+    w.index.name = 'sample_id'
+    w.reset_index().to_parquet(out / 'sample_gene_matrix.parquet', index=False)
+    w.to_csv(out / 'sample_gene_matrix.csv')
+
+    summary = [
+        ('parser_version', V),
+        ('samples_total', m.sample_id.nunique()),
+        ('samples_ok', int((m.status == 'OK').sum())),
+        ('samples_warn', int((m.status == 'WARN').sum())),
+        ('samples_error', int((m.status == 'ERROR').sum())),
+        ('duplicate_sample_ids', int(m.sample_id.duplicated().sum())),
+        ('unmapped_fields_total', int(m.n_unmapped_fields.fillna(0).sum())),
+    ]
+    summary += [(f'apoe_{k}', int(v)) for k, v in ap.apoe_status.value_counts().items()]
+    pd.DataFrame(summary, columns=['metric', 'value']).to_csv(out / 'run_summary.csv', index=False)
+
+    # deduplicated reference catalogue -> <outdir>/../reference/
+    for d in a.ref_dirs:
+        name = Path(d).name
+        fs = glob.glob(os.path.join(d, '*.parquet'))
+        if name in REF and fs:
+            t = pa.concat_tables([pq.read_table(f) for f in fs])
+            keep = ~t.select(REF[name]).to_pandas().duplicated()
+            r = out.parent / 'reference'
+            r.mkdir(exist_ok=True)
+            pq.write_table(t.filter(pa.array(keep.values)), r / f'{name}.parquet', compression='zstd')
+    print(f'matrix samples={len(w)} genes={len(w.columns)}')
