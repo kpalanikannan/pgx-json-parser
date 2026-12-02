@@ -3,7 +3,7 @@
 import argparse,csv,datetime as dt,glob,json,os,re,sys
 from pathlib import Path
 import pyarrow as pa, pyarrow.parquet as pq
-V='1.1.0'; S=pa.string(); I=pa.int32(); B=pa.bool_(); LS=pa.list_(S)
+V='1.1.2'; S=pa.string(); I=pa.int32(); B=pa.bool_(); LS=pa.list_(S)
 
 def text(x):
  if x is None or isinstance(x,(dict,list)): return None
@@ -317,3 +317,39 @@ def matrix(a):
             r.mkdir(exist_ok=True)
             pq.write_table(t.filter(pa.array(keep.values)), r / f'{name}.parquet', compression='zstd')
     print(f'matrix samples={len(w)} genes={len(w.columns)}')
+
+def cli():
+    p = argparse.ArgumentParser(description=f'PharmCAT JSON -> Parquet (v{V})')
+    sp = p.add_subparsers(dest='cmd')
+
+    q = sp.add_parser('parse')
+    q.add_argument('--manifest', required=True)
+    q.add_argument('--batch-id', default='b00001')
+    q.add_argument('--outdir', default='.')
+    q.add_argument('--format', choices=['parquet', 'csv'], default='parquet')
+    q.add_argument('--detail', choices=['full', 'core'], default='full')
+    q.add_argument('--emit-variants', action='store_true')
+    q.add_argument('--include-drug-phenotypes', action='store_true')
+    q.add_argument('--fail-on-error', action='store_true')
+
+    m = sp.add_parser('matrix')
+    m.add_argument('--gene-calls', required=True)
+    m.add_argument('--apoe', required=True)
+    m.add_argument('--manifest', required=True)
+    m.add_argument('--outdir', default='matrix')
+    m.add_argument('--value', choices=['raw', 'harmonised'], default='raw')
+    m.add_argument('--ref-dirs', nargs='*', default=[])
+    m.add_argument('--called-only', action='store_true')
+    m.add_argument('--include-drug-phenotypes', action='store_true')
+    return p
+
+
+if __name__ == '__main__':
+    a = cli().parse_args()
+    if a.cmd == 'parse':
+        parse(a)
+    elif a.cmd == 'matrix':
+        matrix(a)
+    else:
+        cli().print_help()
+        sys.exit(2)
